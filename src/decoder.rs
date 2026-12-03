@@ -1,12 +1,30 @@
 //! Packet-oriented MPEG-1/2 decoding. Sequence headers are validated during
-//! send_packet; receive_frame incrementally reconstructs complete pictures and
-//! returns display order. Flush only marks the compressed-input tail complete.
-//! Two prediction anchors and a possible first field survive between packets.
-//! Output timestamps stay in the packet time base; see `PresentationClock`.
-use oxideav_core::{CodecId, CodecParameters, Decoder, Error, Frame, Packet, PixelFormat, Result, TimeBase, VideoFrame, VideoPlane};
-use crate::{frame_assembly::FrameBuffer, sequence_extension::ChromaFormat, streaming::StreamDecoder, Error as Mpeg12Error};
+//! `send_packet`; `receive_frame` incrementally reconstructs complete pictures
+//! and returns display order. `flush` only marks the compressed-input tail
+//! complete. Two prediction anchors and a possible first field survive between
+//! packets. Output timestamps stay in the packet time base; see
+//! `PresentationClock`. Stream parameters (`width`, `height`, `pixel_format`,
+//! `frame_rate`) are reported via [`Decoder::output_params`] and re-announced
+//! via [`Frame::StreamParams`] when a sequence header changes the shape.
+
+use oxideav_core::{
+    CodecId, CodecOptionsStruct, CodecParameters, Decoder, Error, Frame, OptionField, OptionKind,
+    OptionValue, Packet, PixelFormat, Rational, Result, TimeBase, VideoFrame, VideoPlane,
+    parse_options,
+};
+
+use crate::Error as Mpeg12Error;
+use crate::frame_assembly::FrameBuffer;
+use crate::sequence_extension::ChromaFormat;
+use crate::streaming::StreamDecoder;
 use crate::video_sequence::Stamp;
 
+/// Fold a crate-local [`Mpeg12Error`] into the framework
+/// [`oxideav_core::Error`] the [`Decoder`] contract speaks. A bitstream
+/// constraint violation or a truncated stream is an
+/// [`Error::invalid`](oxideav_core::Error::invalid); a spec-defined but
+/// not-yet-implemented syntax path is an
+/// [`Error::unsupported`](oxideav_core::Error::unsupported).
 fn map_err(err: Mpeg12Error) -> Error {
     match err {
         Mpeg12Error::InvalidBitstream(detail) => Error::invalid(format!("mpeg12video: invalid bitstream: {detail}")),
@@ -18,30 +36,141 @@ fn map_err(err: Mpeg12Error) -> Error {
 pub const MPEG1_CODEC_ID_STR: &str = "mpeg1video";
 /// Codec id string for MPEG-2 video (ITU-T H.262 / ISO/IEC 13818-2).
 pub const MPEG2_CODEC_ID_STR: &str = "mpeg2video";
-/// Build a packet-oriented decoder. Bitstream geometry overrides container hints.
-pub fn make_decoder(params: &CodecParameters) -> Result<Box<dyn Decoder>> {
-    Ok(Box::new(Mpeg12Decoder::new(params.codec_id.clone())))
+/// Options of the runtime decoder, parsed from
+/// [`CodecParameters::options`] by [`make_decoder`].
+///
+/// | key | kind | default | meaning |
+/// |-----|------|---------|---------|
+/// | `strict` | bool | `false` | fail on a damaged or unreferenced picture instead of concealing it |
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct Mpeg12DecoderOptions {
+    /// Return an error for a picture that cannot be decoded instead of
+    /// concealing it (see the [module docs](self)).
+    pub strict: bool,
 }
+
+impl Mpeg12DecoderOptions {
+    /// Set `strict`.
+    #[must_use]
+    pub fn with_strict(mut self, v: bool) -> Self {
+        self.strict = v;
+        self
+    }
+}
+
+impl CodecOptionsStruct for Mpeg12DecoderOptions {
+    const SCHEMA: &'static [OptionField] = &[OptionField {
+        name: "strict",
+        kind: OptionKind::Bool,
+        default: OptionValue::Bool(false),
+        help: "fail on a damaged or unreferenced picture instead of concealing it",
+    }];
+
+    fn apply(&mut self, key: &str, value: &OptionValue) -> Result<()> {
+        match key {
+            "strict" => self.strict = value.as_bool()?,
+            other => {
+                return Err(Error::invalid(format!(
+                    "mpeg12video decoder: unknown option '{other}'"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Build a boxed [`Decoder`] for the codec id named by `params`.
+///
+/// Registered under both `"mpeg1video"` and `"mpeg2video"`; the same
+/// driver decodes either, keyed off the parsed sequence layer rather
+/// than the codec id, which is preserved so [`Decoder::codec_id`]
+/// reports it back verbatim. `params.options` is parsed against
+/// [`Mpeg12DecoderOptions::SCHEMA`].
+///
+/// # Errors
+///
+/// [`Error::invalid`] for a malformed value of one of this decoder's
+/// options (other keys are ignored). Bitstream geometry overrides
+/// container hints.
+pub fn make_decoder(params: &CodecParameters) -> Result<Box<dyn Decoder>> {
+    // The parameter set of a stream often carries its encoder's
+    // options too: only this decoder's own keys are read.
+    let mut own = oxideav_core::CodecOptions::default();
+    for (key, value) in params.options.iter() {
+        if Mpeg12DecoderOptions::SCHEMA.iter().any(|f| f.name == key) {
+            own.insert(key, value);
+        }
+    }
+    let options: Mpeg12DecoderOptions = parse_options(&own)?;
+    Ok(Box::new(Mpeg12Decoder::with_options(
+        params.codec_id.clone(),
+        options,
+    )))
+}
+
+/// The output shape the stream parameters describe.
+type Shape = (usize, usize, ChromaFormat);
 
 #[derive(Debug)]
 pub struct Mpeg12Decoder {
     codec_id: CodecId,
+    options: Mpeg12DecoderOptions,
     stream: StreamDecoder,
-    last_output: Option<(u32, u32, PixelFormat)>,
     clock: PresentationClock,
     failed: bool,
     exec_ctx: oxideav_core::ExecutionContext,
+    shape: Option<Shape>,
+    params: Option<CodecParameters>,
+    generation: u64,
+    held: Option<VideoFrame>,
 }
 impl Mpeg12Decoder {
+    /// Create an empty decoder that reports `codec_id`, with the
+    /// default options.
     pub fn new(codec_id: CodecId) -> Self {
-        Self { codec_id, stream: StreamDecoder::random_access(), last_output: None, clock: PresentationClock::default(), failed: false, exec_ctx: oxideav_core::ExecutionContext::serial() }
+        Self::with_options(codec_id, Mpeg12DecoderOptions::default())
     }
-    fn output_layout(&self) -> Option<(u32, u32, PixelFormat)> {
-        self.last_output.or_else(|| self.stream.dimensions().map(|(w,h,c)| (w as u32,h as u32,pixel_format(c))))
+
+    /// Create an empty decoder that reports `codec_id`.
+    pub fn with_options(codec_id: CodecId, options: Mpeg12DecoderOptions) -> Self {
+        Self {
+            codec_id,
+            options,
+            stream: Self::driver(options),
+            clock: PresentationClock::default(),
+            failed: false,
+            exec_ctx: oxideav_core::ExecutionContext::serial(),
+            shape: None,
+            params: None,
+            generation: 0,
+            held: None,
+        }
     }
+
+    fn driver(options: Mpeg12DecoderOptions) -> StreamDecoder {
+        if options.strict {
+            StreamDecoder::strict()
+        } else {
+            StreamDecoder::random_access()
+        }
+    }
+
+    fn params_for(&self, shape: Shape, frame_rate: Option<(u32, u32)>) -> CodecParameters {
+        let mut params = CodecParameters::video(self.codec_id.clone());
+        params.width = Some(shape.0 as u32);
+        params.height = Some(shape.1 as u32);
+        params.pixel_format = Some(pixel_format(shape.2));
+        params.frame_rate = frame_rate.map(|(n, d)| Rational::new(i64::from(n), i64::from(d)));
+        params
+    }
+
     fn fail(&mut self, err: Mpeg12Error) -> Error {
         // Damaged reference/quantizer state cannot leak into a later epoch.
-        self.stream = StreamDecoder::random_access();
+        self.stream = Self::driver(self.options);
+        self.held = None;
+        self.shape = None;
+        self.params = None;
         self.failed = true;
         map_err(err)
     }
@@ -50,6 +179,7 @@ impl Decoder for Mpeg12Decoder {
     fn codec_id(&self) -> &CodecId { &self.codec_id }
     fn set_execution_context(&mut self, ctx: &oxideav_core::ExecutionContext) {
         self.exec_ctx = ctx.clone();
+        self.stream.set_execution_context(ctx);
     }
     fn send_packet(&mut self, packet: &Packet) -> Result<()> {
         if self.failed { return Err(Error::invalid("mpeg12video: reset required after decode error")); }
@@ -57,8 +187,11 @@ impl Decoder for Mpeg12Decoder {
         self.stream.push(&packet.data, Stamp { pts: packet.pts, dts: packet.dts }).map_err(|err| self.fail(err))
     }
     fn receive_frame(&mut self) -> Result<Frame> {
-        self.stream.set_execution_context(&self.exec_ctx);
         if self.failed { return Err(Error::invalid("mpeg12video: reset required after decode error")); }
+        if let Some(vf) = self.held.take() {
+            return Ok(Frame::Video(vf));
+        }
+        self.stream.set_execution_context(&self.exec_ctx);
         let Some(released) = self.stream.next().map_err(|err| self.fail(err))? else {
             return Err(if self.stream.is_drained() { Error::Eof } else { Error::NeedMore });
         };
@@ -66,12 +199,24 @@ impl Decoder for Mpeg12Decoder {
         let pts = self.clock.present(picture.stamp.pts, released.release_dts, picture.duration)
             .map_err(|Unrepresentable| Error::invalid("mpeg12video: presentation time does not fit i64 ticks"))?;
         let frame = &picture.decoded.frame;
-        self.last_output = Some((frame.width as u32, frame.height as u32, pixel_format(frame.chroma_format)));
+        let shape = (frame.width, frame.height, frame.chroma_format);
+        let frame_rate = picture.frame_rate;
         let mut vf = match std::sync::Arc::try_unwrap(released.picture) {
             Ok(output) => owned_frame_buffer_to_video_frame(output.decoded.frame),
             Err(output) => frame_buffer_to_video_frame(&output.decoded.frame),
         };
         vf.pts = pts;
+        if self.shape != Some(shape) {
+            let params = self.params_for(shape, frame_rate);
+            let emit_event = self.shape.is_some();
+            self.shape = Some(shape);
+            self.params = Some(params.clone());
+            if emit_event {
+                self.generation = self.generation.wrapping_add(1);
+                self.held = Some(vf);
+                return Ok(Frame::StreamParams(Box::new(params)));
+            }
+        }
         Ok(Frame::Video(vf))
     }
     fn flush(&mut self) -> Result<()> {
@@ -80,14 +225,30 @@ impl Decoder for Mpeg12Decoder {
         Ok(())
     }
     fn reset(&mut self) -> Result<()> {
-        self.stream = StreamDecoder::random_access();
-        self.last_output = None;
+        self.stream = Self::driver(self.options);
         self.clock = PresentationClock::default();
         self.failed = false;
+        self.held = None;
+        self.shape = None;
+        self.params = None;
         Ok(())
     }
-    fn output_pixel_format(&self) -> Option<PixelFormat> { self.output_layout().map(|(_,_,c)| c) }
-    fn output_video_dimensions(&self) -> Option<(u32,u32)> { self.output_layout().map(|(w,h,_)| (w,h)) }
+    fn output_pixel_format(&self) -> Option<PixelFormat> {
+        self.output_params().and_then(|p| p.pixel_format)
+    }
+    fn output_video_dimensions(&self) -> Option<(u32, u32)> {
+        let p = self.output_params()?;
+        p.width.zip(p.height)
+    }
+    fn output_params(&self) -> Option<CodecParameters> {
+        self.params.clone().or_else(|| {
+            let shape = self.stream.dimensions()?;
+            Some(self.params_for(shape, self.stream.frame_rate()))
+        })
+    }
+    fn output_params_generation(&self) -> u64 {
+        self.generation
+    }
 }
 
 /// Display-order presentation times in the packet time base. Between a

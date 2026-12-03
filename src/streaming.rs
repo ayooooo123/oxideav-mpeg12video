@@ -29,12 +29,21 @@ impl StreamDecoder {
         Self { pictures: PictureDecoder::random_access(), ..Self::default() }
     }
 
+    /// Strict decoder that rejects damaged or unreferenced pictures.
+    pub(crate) fn strict() -> Self {
+        Self { pictures: PictureDecoder::strict(), ..Self::default() }
+    }
+
     pub(crate) fn set_execution_context(&mut self, ctx: &oxideav_core::ExecutionContext) {
         self.pictures.set_execution_context(ctx);
     }
 
     pub(crate) fn dimensions(&self) -> Option<(usize, usize, ChromaFormat)> {
         self.initial_geometry
+    }
+
+    pub(crate) fn frame_rate(&self) -> Option<(u32, u32)> {
+        self.pictures.frame_rate()
     }
 
     fn compact(&mut self) {

@@ -8,16 +8,44 @@ to [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `tests/blackbox_matrix.rs`: a live interoperability matrix against a black-box encoder and decoder (skipped when the binary is absent) — 279 foreign streams decoded by this crate, 345 streams of this crate's encoders decoded by the black box, five mid-stream sequence changes; all within the IEEE 1180 bound the test documents.
+- `examples/encode_yuv`: raw planar YCbCr to an elementary stream through the runtime encoder and its options.
+- Runtime decoder: `output_params()` (size, pixel format, frame rate), a `Frame::StreamParams` event plus `output_params_generation()` when a sequence header changes the shape mid-stream, frames stamped with the presentation time of the packet that carried their picture start code, and `Mpeg12DecoderOptions` (`strict`). `SequenceDecoder::frame_rate()`.
+- ISO/IEC 11172-2 skipped macroblocks (§2.4.4.4): `encode_mpeg1_p_picture_with_skips`, `encode_mpeg1_b_picture_with_skips`, `encode_mpeg1_display_order_sequence_with_skips`; the runtime `mpeg1video` encoder uses them by default (mean BD-rate against the black-box encoder over three clips +4.9 % → −0.7 %).
+- Skipped macroblocks under CBR: `CbrConfig::skipped_macroblocks` (frame pictures) and `encode_mpeg1_cbr_sequence_with_skips`; the runtime encoder's `skipped_macroblocks` option reaches both.
+- `FrameEncodeOptions::quantiser_scale_code` (a per-picture quantiser override) and the runtime option `b_quantiser_scale_code` (a separate quantiser for B-pictures).
+- `encode_repeat_p_picture` / `encode_repeat_b_picture` and the ISO/IEC 11172-2 `encode_mpeg1_repeat_p_picture` / `encode_mpeg1_repeat_b_picture`: a picture that repeats its forward reference, the smallest the syntax allows.
+
+### Fixed
+
+- CBR at low bit rates: predicted pictures leave a reserve in the VBV buffer for the next I-picture (the controller used to spend it and then fail the C.6 bound at every quantiser), and a predicted picture that fits at no quantiser is replaced by a repeat picture instead of failing the encode (frame pictures and ISO/IEC 11172-2).
+- Runtime encoder: the default `vbv_buffer_size_value` holds at least four picture periods of the bit rate (at 15 Mbit/s the fixed default was smaller than one picture, which no stream can satisfy).
+- Runtime encoder: `repeat_first_field` in an interlaced sequence sets `progressive_frame = 1` as §6.3.10 requires, instead of being rejected.
+- ISO/IEC 11172-2 encoders refuse pictures taller than 2800 lines (175 slice rows, §2.4.3.5) instead of writing slice start codes outside the slice range.
+
+### Changed
+
+- The runtime encoder returns one packet per coded frame (coded order, `pts` / `dts` / keyframe flags, the input frames' presentation times) and codes a closed GOP as soon as the next one starts, instead of one packet holding the whole stream at `flush()`; every GOP starts with a sequence header and carries the running GOP time code. CBR and data partitioning still code the whole sequence at `flush()`.
+- The runtime encoder emits skipped macroblocks by default (`skipped_macroblocks = true`; constant-quantiser frame pictures): against the black-box encoder the mean BD-rate over three clips moves from +5.8 % to +0.4 %. The option is no longer rejected where it has no effect (the field structures).
+- The runtime decoder decodes on demand: `send_packet` only queues the bytes and each `receive_frame` reconstructs up to the next frame, so a packet holding many pictures is never decoded (or held as frames) ahead of the caller, and bitstream errors are reported by `receive_frame`.
+- The runtime decoder conceals damaged pictures and drops B-pictures without a forward reference by default (`strict = true` restores the fail-fast behaviour), and `reset()` keeps the sequence layer.
+
 - `SequenceDecoder::reset()` (a seek: drops the buffered bytes, the §7.6 anchors, the held-back anchor and any pending field, keeps the sequence layer so a later GOP decodes without its sequence header) and `SequenceDecoder::has_sequence()`.
 - `Default` on the stats, report and layer-output records that lacked it; full-field `FieldSearchResult::new`, `IntraPictureParams::new`, `TemporalScalableDecoded::new` and `VbvParams::new`; `with_<field>` setters on every newly `#[non_exhaustive]` record. Tests, examples and fuzz targets build records through them.
 
 ### Changed
 
+- `idct_8x8` runs in integer arithmetic (15-bit fixed-point cosine constants, 8 fraction bits kept between the row and column passes, rounding half away from zero, an exact `F[0][0] / 8` path for DC-only blocks) instead of double precision, and meets the IEEE 1180-1990 procedure on its integer output (`tests/idct_p1180_conformance.rs`). Samples can differ from the previous double-precision transform by one level, inside the accuracy IEEE 1180 allows; the self-encoded corpus streams and their reference decodes were refreshed for that, and the reconstruction no longer depends on the host math library.
 - API hygiene: enums `Error`, `InterError`, `PictureStructureOption`, `RateControlOption`, `PulldownOption`, `RemovalInterval`, `VbvViolation`, `VbvStandard` and `VbvVerifyError` are now `#[non_exhaustive]`, as are the option / stats / params / layer-output records `FrameEncodeStats`, `FrameEncodeOptions`, `Mpeg12EncoderOptions`, `FieldSearchResult`, `FieldModeStats`, `FrameBuffer`, `IntraPictureParams`, `IntraDecodeContext`, `FrameFieldStats`, `Mpeg1SequenceParams`, `Mpeg1PictureParams`, `CbrConfig`, `CbrEncoded`, `SnrEncoded`, `SpatialScalableDecoded`, `SpatialLayerConfig`, `SpatialStats`, `SpatialEncoded`, `TemporalScalableDecoded`, `TemporalLayerConfig`, `TemporalEncoded`, `VbvParams`, `VbvPictureRecord`, `VbvStreamReport`. `PictureCodingType`, `ChromaFormat` and the `dct_coeff` syntax enums stay exhaustive (spec-fixed). The §6/§7 syntax-walker modules were already `#[doc(hidden)]`.
 
 ### Performance
 
+- The motion searches (frame, field-picture, field-in-frame and 16×8) compute each candidate's SAD straight from the reference plane (`motion_estimation::block_sad`) instead of forming a prediction block per candidate, and the frame-picture search rejects candidates through a lower bound on their SAD from block sums of the reference (`ReferenceSums`, `estimate_forward_mv_with_sums`). Same vectors, byte-identical streams: 720×480 frame-picture encode 0.540 → 0.034 CPU s per frame, 1920×1080 4.53 → 0.19.
+- Thread budgets (default serial, output identical at every budget): the runtime encoder codes as many closed GOPs side by side as `set_execution_context` grants (720×480: 19 → 77 fps on 4 threads); the decoder (`set_execution_context`, `SequenceDecoder::with_threads`, `decode_inter_picture_with_threads`) decodes the slices of P- and B-frame pictures in row bands (1920×1080: 123 → 233 fps on 4 threads).
+- The integer IDCT groups each 8-point sum by the cosine table's symmetry (22 multiplies a pass instead of 64) and stores the row pass transposed, so the column pass reads whole columns; output is bit-identical to the plain matrix product, which a test checks over every single coefficient at its extremes and 50,000 seeded blocks.
+- `write_inter_block` copies each prediction row once and fills the destination row through `Plane::row_span_mut` (a slice clipped exactly as `put_sample` drops out-of-bounds writes), so the add-and-saturate vectorizes instead of going through a bounds-checked read and write per sample. Output is unchanged; a differential test checks 20,000 seeded cases against the per-sample form.
 - `dct_coeff` decode (MPEG-1 Tables B.5c–B.5f, MPEG-2 Tables B-14 / B-15 / B-16) is one lookup on the next 16 bits in a prefix-code table built once from the transcribed rows, instead of a walk over every codeword; the walk still decides near the end of the buffer, so results and errors are unchanged (about 2.6–3× faster decode on 720×576 MPEG-2).
+- `predict_block` forms a block whose reference area (with the extra column and row the half-sample averages read) lies inside the plane one row slice at a time, in loops the compiler vectorizes into byte averages; blocks reaching past an edge still go sample by sample (`predict_block_by_sample`). Results are unchanged; a seeded differential test compares the two over 16,000 blocks.
 
 ### Changed — PearTube streaming fork
 

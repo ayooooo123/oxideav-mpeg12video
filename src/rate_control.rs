@@ -68,6 +68,9 @@ pub struct CbrConfig {
     /// The `quantiser_scale_code` every picture type starts from
     /// (`1..=31`); the controller adapts from here.
     pub initial_quantiser_scale_code: u8,
+    /// Emit §7.6.6 skipped macroblocks in the P- and B-pictures
+    /// ([`encode_cbr_gop_sequence`]; off by default).
+    pub skipped_macroblocks: bool,
 }
 
 impl CbrConfig {
@@ -98,6 +101,13 @@ impl CbrConfig {
         self.initial_quantiser_scale_code = v;
         self
     }
+
+    /// Set `skipped_macroblocks`.
+    #[must_use]
+    pub fn with_skipped_macroblocks(mut self, v: bool) -> Self {
+        self.skipped_macroblocks = v;
+        self
+    }
 }
 
 impl Default for CbrConfig {
@@ -107,6 +117,7 @@ impl Default for CbrConfig {
             vbv_buffer_size_value: 20,
             frame_rate_code: 3, // 25 frames/s
             initial_quantiser_scale_code: 6,
+            skipped_macroblocks: false,
         }
     }
 }
@@ -196,6 +207,10 @@ fn type_target_bits(
     ]
 }
 
+/// Produces a picture that repeats its forward reference (the picture
+/// layer and, for an anchor, its reconstruction).
+type RepeatPicture<'a> = dyn Fn() -> Result<(Vec<u8>, Option<FrameBuffer>)> + 'a;
+
 /// The CBR writer state threaded through the coded-order emission.
 struct CbrWriter {
     out: Vec<u8>,
@@ -214,6 +229,8 @@ struct CbrWriter {
     buffer_bits: u64,
     /// `R` in bits/s.
     bit_rate: u64,
+    /// Size of the most recent I-picture (0 before the first).
+    last_i_bits: u64,
 }
 
 impl CbrWriter {
@@ -234,7 +251,26 @@ impl CbrWriter {
         kind: PictureKind,
         interval: RemovalInterval,
         is_last: bool,
+        enc: F,
+    ) -> Result<Option<FrameBuffer>>
+    where
+        F: FnMut(u8) -> Result<(Vec<u8>, Option<FrameBuffer>)>,
+    {
+        self.emit_with_fallback(headers, kind, interval, is_last, enc, None)
+    }
+
+    /// [`Self::emit`] with a last resort: when the picture exceeds the
+    /// C.6 bound even at `quantiser_scale_code` 31, `repeat` (a
+    /// picture that repeats its forward reference, a few bytes per
+    /// macroblock row) is emitted in its place.
+    fn emit_with_fallback<F>(
+        &mut self,
+        headers: &[u8],
+        kind: PictureKind,
+        interval: RemovalInterval,
+        is_last: bool,
         mut enc: F,
+        repeat: Option<&RepeatPicture<'_>>,
     ) -> Result<Option<FrameBuffer>>
     where
         F: FnMut(u8) -> Result<(Vec<u8>, Option<FrameBuffer>)>,
@@ -263,13 +299,32 @@ impl CbrWriter {
         let (mut layer, mut recon) = enc(q)?;
         // C.6 hard bound: coarsen until the picture fits the buffer's
         // available data at its removal time.
+        //
+        // Predicted pictures additionally leave a reserve in the
+        // buffer — half of it, or what the last I-picture needed —
+        // so the next I-picture is not starved by its GOP's tail; an
+        // I-picture leaves an eighth for the pictures that follow it.
+        let reserve = match kind {
+            PictureKind::I => self.buffer_bits / 8,
+            PictureKind::P | PictureKind::B => {
+                (self.buffer_bits / 2).max((self.last_i_bits * 5 / 4).min(self.buffer_bits * 3 / 4))
+            }
+        };
+        let soft_max_end = max_end.saturating_sub(reserve);
         let mut guard = 0u32;
-        while end_bits_with(self.out.len(), layer.len()) > max_end && q < 31 && guard < 16 {
+        while end_bits_with(self.out.len(), layer.len()) > soft_max_end && q < 31 && guard < 16 {
             q = (q + 1 + q / 4).min(31);
             let (l, r) = enc(q)?;
             layer = l;
             recon = r;
             guard += 1;
+        }
+        if end_bits_with(self.out.len(), layer.len()) > max_end
+            && let Some(repeat) = repeat
+        {
+            let (l, r) = repeat()?;
+            layer = l;
+            recon = r;
         }
         if end_bits_with(self.out.len(), layer.len()) > max_end {
             return Err(Error::InvalidBitstream(
@@ -280,6 +335,9 @@ impl CbrWriter {
 
         patch_vbv_delay(&mut layer, delay)?;
         let actual_bits = (layer.len() as u64) * 8;
+        if kind == PictureKind::I {
+            self.last_i_bits = actual_bits;
+        }
         self.out.extend_from_slice(&layer);
         if is_last {
             self.out.extend_from_slice(&SEQUENCE_END_CODE.to_be_bytes());
@@ -396,6 +454,11 @@ pub fn encode_cbr_gop_sequence(
 
     let step = b_between + 1;
     let target_bits = type_target_bits(bit_rate, frame_rate, b_between, anchors_per_gop);
+    // The default §6.3.11 matrices (none are downloaded) and the
+    // per-picture options of the P / B encoders.
+    let matrix_state = crate::quant_matrix_extension::QuantiserMatrixState::default();
+    let picture_options = crate::encode_options::FrameEncodeOptions::default()
+        .with_skipped_macroblocks(cbr.skipped_macroblocks);
 
     let sequence_params = SequenceHeaderParams {
         horizontal_size: params.width as u16,
@@ -422,6 +485,7 @@ pub fn encode_cbr_gop_sequence(
         started: false,
         buffer_bits,
         bit_rate,
+        last_i_bits: 0,
     };
 
     // The coded-order GOP walk mirrors
@@ -482,20 +546,39 @@ pub fn encode_cbr_gop_sequence(
             let is_last = coded == total;
             let p_frame = &frames[next_anchor];
             let fwd = forward_ref.clone();
+            let repeat_p = || {
+                let mut bw = BitWriter::new();
+                crate::p_picture_encoder::encode_repeat_p_picture(
+                    &mut bw,
+                    params,
+                    (next_anchor - gop_start) as u16,
+                    forward_f_code,
+                )?;
+                Ok((bw.finish(), Some(fwd.clone())))
+            };
             let backward_ref = w
-                .emit(&[], PictureKind::P, RemovalInterval::Frame, is_last, |q| {
-                    let mut bw = BitWriter::new();
-                    let recon = crate::p_picture_encoder::encode_p_picture(
-                        &mut bw,
-                        p_frame,
-                        &fwd,
-                        params,
-                        (next_anchor - gop_start) as u16,
-                        q,
-                        forward_f_code,
-                    )?;
-                    Ok((bw.finish(), Some(recon)))
-                })?
+                .emit_with_fallback(
+                    &[],
+                    PictureKind::P,
+                    RemovalInterval::Frame,
+                    is_last,
+                    |q| {
+                        let mut bw = BitWriter::new();
+                        let recon = crate::p_picture_encoder::encode_p_picture_with_options(
+                            &mut bw,
+                            p_frame,
+                            &fwd,
+                            params,
+                            (next_anchor - gop_start) as u16,
+                            q,
+                            forward_f_code,
+                            &matrix_state,
+                            picture_options,
+                        )?;
+                        Ok((bw.finish(), Some(recon)))
+                    },
+                    Some(&repeat_p),
+                )?
                 .expect("P emission returns a reconstruction");
 
             for b in (prev_anchor + 1)..next_anchor {
@@ -504,21 +587,41 @@ pub fn encode_cbr_gop_sequence(
                 let b_frame = &frames[b];
                 let fwd = &forward_ref;
                 let bwd = &backward_ref;
-                w.emit(&[], PictureKind::B, RemovalInterval::Frame, is_last, |q| {
+                let repeat_b = || {
                     let mut bw = BitWriter::new();
-                    crate::b_picture_encoder::encode_b_picture(
+                    crate::p_picture_encoder::encode_repeat_b_picture(
                         &mut bw,
-                        b_frame,
-                        fwd,
-                        bwd,
                         params,
                         (b - gop_start) as u16,
-                        q,
                         forward_f_code,
                         backward_f_code,
                     )?;
                     Ok((bw.finish(), None))
-                })?;
+                };
+                w.emit_with_fallback(
+                    &[],
+                    PictureKind::B,
+                    RemovalInterval::Frame,
+                    is_last,
+                    |q| {
+                        let mut bw = BitWriter::new();
+                        crate::b_picture_encoder::encode_b_picture_with_options(
+                            &mut bw,
+                            b_frame,
+                            fwd,
+                            bwd,
+                            params,
+                            (b - gop_start) as u16,
+                            q,
+                            forward_f_code,
+                            backward_f_code,
+                            &matrix_state,
+                            picture_options,
+                        )?;
+                        Ok((bw.finish(), None))
+                    },
+                    Some(&repeat_b),
+                )?;
             }
 
             forward_ref = backward_ref;
@@ -572,8 +675,37 @@ pub fn encode_mpeg1_cbr_sequence(
     forward_f_code: u8,
     backward_f_code: u8,
 ) -> Result<CbrEncoded> {
+    encode_mpeg1_cbr_sequence_with_skips(
+        frames,
+        b_between,
+        anchors_per_gop,
+        seq,
+        initial_quantizer_scale_code,
+        forward_f_code,
+        backward_f_code,
+        false,
+    )
+}
+
+/// [`encode_mpeg1_cbr_sequence`] whose P- and B-pictures emit
+/// §2.4.4.4 skipped macroblocks when `skipped_macroblocks` is set.
+///
+/// # Errors
+/// As [`encode_mpeg1_cbr_sequence`].
+#[allow(clippy::too_many_arguments)]
+pub fn encode_mpeg1_cbr_sequence_with_skips(
+    frames: &[FrameBuffer],
+    b_between: usize,
+    anchors_per_gop: usize,
+    seq: &Mpeg1SequenceParams,
+    initial_quantizer_scale_code: u8,
+    forward_f_code: u8,
+    backward_f_code: u8,
+    skipped_macroblocks: bool,
+) -> Result<CbrEncoded> {
     use crate::mpeg1_encoder::{
-        encode_mpeg1_b_picture, encode_mpeg1_intra_picture, encode_mpeg1_p_picture, picture_params,
+        encode_mpeg1_b_picture_with_skips, encode_mpeg1_intra_picture,
+        encode_mpeg1_p_picture_with_skips, picture_params,
     };
     use crate::mpeg1_stream_writer::{
         constrained_parameters_admissible, write_mpeg1_sequence_header,
@@ -652,6 +784,7 @@ pub fn encode_mpeg1_cbr_sequence(
         started: false,
         buffer_bits,
         bit_rate,
+        last_i_bits: 0,
     };
 
     // The coded-order GOP walk mirrors
@@ -701,21 +834,39 @@ pub fn encode_mpeg1_cbr_sequence(
             let is_last = coded == total;
             let p_frame = &frames[next_anchor];
             let fwd = forward_ref.clone();
+            let repeat_p = || {
+                let mut bw = BitWriter::new();
+                crate::mpeg1_encoder::encode_mpeg1_repeat_p_picture(
+                    &mut bw,
+                    &params,
+                    (next_anchor - gop_start) as u16,
+                    forward_f_code,
+                )?;
+                Ok((bw.finish(), Some(fwd.clone())))
+            };
             let backward_ref = w
-                .emit(&[], PictureKind::P, RemovalInterval::Frame, is_last, |q| {
-                    let mut bw = BitWriter::new();
-                    let recon = encode_mpeg1_p_picture(
-                        &mut bw,
-                        p_frame,
-                        &fwd,
-                        &params,
-                        (next_anchor - gop_start) as u16,
-                        q,
-                        forward_f_code,
-                        false,
-                    )?;
-                    Ok((bw.finish(), Some(recon)))
-                })?
+                .emit_with_fallback(
+                    &[],
+                    PictureKind::P,
+                    RemovalInterval::Frame,
+                    is_last,
+                    |q| {
+                        let mut bw = BitWriter::new();
+                        let recon = encode_mpeg1_p_picture_with_skips(
+                            &mut bw,
+                            p_frame,
+                            &fwd,
+                            &params,
+                            (next_anchor - gop_start) as u16,
+                            q,
+                            forward_f_code,
+                            false,
+                            skipped_macroblocks,
+                        )?;
+                        Ok((bw.finish(), Some(recon)))
+                    },
+                    Some(&repeat_p),
+                )?
                 .expect("P emission returns a reconstruction");
 
             for b in (prev_anchor + 1)..next_anchor {
@@ -724,23 +875,42 @@ pub fn encode_mpeg1_cbr_sequence(
                 let b_frame = &frames[b];
                 let fwd = &forward_ref;
                 let bwd = &backward_ref;
-                w.emit(&[], PictureKind::B, RemovalInterval::Frame, is_last, |q| {
+                let repeat_b = || {
                     let mut bw = BitWriter::new();
-                    encode_mpeg1_b_picture(
+                    crate::mpeg1_encoder::encode_mpeg1_repeat_b_picture(
                         &mut bw,
-                        b_frame,
-                        fwd,
-                        bwd,
                         &params,
                         (b - gop_start) as u16,
-                        q,
                         forward_f_code,
                         backward_f_code,
-                        false,
-                        false,
                     )?;
                     Ok((bw.finish(), None))
-                })?;
+                };
+                w.emit_with_fallback(
+                    &[],
+                    PictureKind::B,
+                    RemovalInterval::Frame,
+                    is_last,
+                    |q| {
+                        let mut bw = BitWriter::new();
+                        encode_mpeg1_b_picture_with_skips(
+                            &mut bw,
+                            b_frame,
+                            fwd,
+                            bwd,
+                            &params,
+                            (b - gop_start) as u16,
+                            q,
+                            forward_f_code,
+                            backward_f_code,
+                            false,
+                            false,
+                            skipped_macroblocks,
+                        )?;
+                        Ok((bw.finish(), None))
+                    },
+                    Some(&repeat_b),
+                )?;
             }
 
             forward_ref = backward_ref;
@@ -883,6 +1053,7 @@ pub fn encode_field_cbr_gop_sequence(
         started: false,
         buffer_bits,
         bit_rate,
+        last_i_bits: 0,
     };
 
     // Two VBV pictures (fields) per coded frame; is_last on the very

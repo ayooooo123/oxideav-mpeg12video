@@ -98,7 +98,7 @@ use crate::picture_header::{
 use crate::dual_prime::FieldParity;
 use crate::picture_reconstruction::{
     PicturePredictionParams, decode_field_picture_from, decode_field_picture_with_matrices,
-    decode_inter_picture_with_matrices,
+    decode_inter_picture_with_threads,
 };
 use crate::quant_matrix_extension::{QuantMatrixExtension, QuantiserMatrixState};
 use crate::sequence_extension::{ChromaFormat, Mpeg2Sequence};
@@ -275,6 +275,8 @@ pub(crate) struct OutputPicture {
     /// §6.3.10 field/frame repeats at the Table 6-4 rate. `None` when the
     /// sequence uses a reserved `frame_rate_code`.
     pub duration: Option<(u64, u64)>,
+    /// Declared frame rate `(num, den)` of the sequence this picture belongs to.
+    pub frame_rate: Option<(u32, u32)>,
 }
 
 /// A display-order picture and the decode time that released it. In the
@@ -303,6 +305,8 @@ pub(crate) struct PictureDecoder {
     closed_gop: bool,
     /// Input may begin at any picture rather than at a sequence start.
     random_access: bool,
+    /// Fail instead of concealing damaged or unreferenced pictures.
+    strict: bool,
     exec_ctx: oxideav_core::ExecutionContext,
 }
 
@@ -313,6 +317,14 @@ impl PictureDecoder {
 
     pub(crate) fn random_access() -> Self {
         Self { random_access: true, ..Self::default() }
+    }
+
+    pub(crate) fn strict() -> Self {
+        Self { strict: true, ..Self::default() }
+    }
+
+    pub(crate) fn frame_rate(&self) -> Option<(u32, u32)> {
+        self.output.frame_rate
     }
 
     pub(crate) fn is_random_access(&self) -> bool {
@@ -357,6 +369,23 @@ impl PictureDecoder {
         if let SequenceGeometry::Mpeg2(params, _) = geometry {
             apply_quant_matrix_extensions(region, params.chroma_format, &mut self.matrices)?;
         }
+        if self.strict && self.pending_field.is_none() {
+            match coding_type {
+                PictureCodingType::Predictive if self.backward.is_none() => {
+                    return Err(Error::InvalidBitstream(
+                        "P-picture without a prior reference anchor",
+                    ));
+                }
+                PictureCodingType::Bidirectional
+                    if self.backward.is_none() || (self.forward.is_none() && !self.closed_gop) =>
+                {
+                    return Err(Error::InvalidBitstream(
+                        "B-picture without required reference anchors",
+                    ));
+                }
+                _ => {}
+            }
+        }
         // After random access, drop pictures whose references precede the
         // entry point, as FFmpeg does: P/B before any anchor, and the leading
         // B-pictures of an open GOP. A second field follows its first.
@@ -395,9 +424,15 @@ impl PictureDecoder {
                     let fresh = FrameBuffer::new(params.width, params.height, ChromaFormat::Yuv420);
                     let frame = match self.ff_frame(region, coding_type, mpeg1_pic(&header, &params), fresh)? {
                         ff_decode::Decoded::Complete(frame) => frame,
+                        ff_decode::Decoded::Abandoned(_) if self.strict => {
+                            return Err(Error::InvalidBitstream("damaged MPEG-1 picture"));
+                        }
                         ff_decode::Decoded::Abandoned(frame) => {
                             abandoned = true;
                             frame
+                        }
+                        ff_decode::Decoded::NotStarted if self.strict => {
+                            return Err(Error::InvalidBitstream("damaged MPEG-1 picture"));
                         }
                         ff_decode::Decoded::NotStarted => return Ok(None),
                     };
@@ -423,9 +458,15 @@ impl PictureDecoder {
                         let pic = mpeg2_pic(&header, &ext, &params, &self.matrices);
                         let frame = match self.ff_frame(region, coding_type, pic, params.new_frame_buffer())? {
                             ff_decode::Decoded::Complete(frame) => frame,
+                            ff_decode::Decoded::Abandoned(_) if self.strict => {
+                                return Err(Error::InvalidBitstream("damaged MPEG-2 picture"));
+                            }
                             ff_decode::Decoded::Abandoned(frame) => {
                                 abandoned = true;
                                 frame
+                            }
+                            ff_decode::Decoded::NotStarted if self.strict => {
+                                return Err(Error::InvalidBitstream("damaged MPEG-2 picture"));
                             }
                             ff_decode::Decoded::NotStarted => return Ok(None),
                         };
@@ -439,9 +480,17 @@ impl PictureDecoder {
                             stream_offset: None,
                         }
                     } else {
-                        match reconstruct_picture(region, &header, &ext, params, forward, backward, &self.matrices) {
+                        match reconstruct_picture(
+                            region,
+                            &header,
+                            &ext,
+                            params,
+                            (forward, backward),
+                            &self.matrices,
+                            self.exec_ctx.threads,
+                        ) {
                             Ok(decoded) => decoded,
-                            Err(_) if b_picture => return Ok(None),
+                            Err(_) if b_picture && !self.strict => return Ok(None),
                             Err(err) => return Err(err),
                         }
                     }
@@ -467,7 +516,12 @@ impl PictureDecoder {
         let fields = if progressive_sequence { 2 * decoded.output_frame_count() } else { decoded.output_field_count() };
         let duration = self.output.frame_rate.map(|(num, den)| (u64::from(fields) * u64::from(den), 2 * u64::from(num)));
         let release_dts = frame_stamp.decode_time();
-        let frame = std::sync::Arc::new(OutputPicture { decoded, stamp: frame_stamp, duration });
+        let frame = std::sync::Arc::new(OutputPicture {
+            decoded,
+            stamp: frame_stamp,
+            duration,
+            frame_rate: self.output.frame_rate,
+        });
         if abandoned {
             // FFmpeg shows nothing now. An I- or P-picture already is the
             // newest anchor; the one it displaces is never shown, and it
@@ -610,6 +664,10 @@ pub struct SequenceDecoder {
     /// Stream offset at which the caller declared an access unit to end
     /// (see [`end_access_unit`](Self::end_access_unit)).
     unit_end: Option<u64>,
+    /// Frame rate of the most recent sequence header.
+    frame_rate: Option<(u32, u32)>,
+    /// Thread budget (see [`with_threads`](Self::with_threads)).
+    threads: usize,
 }
 
 /// The running decode state of the §6.2.2 `video_sequence()` walk.
@@ -637,6 +695,9 @@ struct SequenceState {
     pending_field: Option<PendingField>,
     /// Stream offset of the held first field's picture start code.
     first_field_offset: Option<u64>,
+    /// Thread budget for slice-parallel picture decode (`<= 1` =
+    /// serial).
+    threads: usize,
 }
 
 impl SequenceDecoder {
@@ -671,6 +732,34 @@ impl SequenceDecoder {
     pub fn coded_order(mut self) -> Self {
         self.coded_order = true;
         self
+    }
+
+    /// The frame rate `(numerator, denominator)` the most recent
+    /// sequence header declares — Table 6-4 `frame_rate_code`, scaled
+    /// by the `sequence_extension()`'s `frame_rate_extension_n` /
+    /// `_d` (§6.3.3; §2.4.3.2 `picture_rate` for ISO/IEC 11172-2).
+    /// `None` before the first header, or for a reserved code.
+    pub fn frame_rate(&self) -> Option<(u32, u32)> {
+        self.frame_rate
+    }
+
+    /// Grant a thread budget: the slices of P- and B-frame pictures
+    /// are decoded on up to `threads` threads (see
+    /// [`crate::picture_reconstruction::decode_inter_picture_with_threads`]).
+    /// The default is serial, and the frames are the same at every
+    /// budget. Chains after [`new`](Self::new) or
+    /// [`with_concealment`](Self::with_concealment).
+    pub fn with_threads(mut self, threads: usize) -> Self {
+        self.set_threads(threads);
+        self
+    }
+
+    /// [`with_threads`](Self::with_threads) on an existing decoder.
+    pub fn set_threads(&mut self, threads: usize) {
+        self.threads = threads;
+        if let Some(state) = self.state.as_mut() {
+            state.threads = threads;
+        }
     }
 
     /// Pictures replaced by a concealment copy so far.
@@ -791,6 +880,7 @@ impl SequenceDecoder {
             return Ok(false);
         }
         let (geometry, _) = sequence_geometry_at(&self.buf[at..])?;
+        self.frame_rate = sequence_frame_rate_at(&self.buf[at..]);
         self.state = Some(SequenceState {
             geometry,
             matrices: geometry.initial_matrices(),
@@ -799,6 +889,7 @@ impl SequenceDecoder {
             backward_anchor: None,
             pending_field: None,
             first_field_offset: None,
+            threads: self.threads,
         });
         Ok(true)
     }
@@ -838,6 +929,7 @@ impl SequenceDecoder {
                 self.offset = code_start;
                 return Ok(false);
             }
+            self.frame_rate = sequence_frame_rate_at(&self.buf[code_start..]);
             let state = self.state.as_mut().expect("sequence started");
             state.geometry = sequence_geometry_at(&self.buf[code_start..])?.0;
             // §6.3.11: "When a sequence_header_code is decoded all
@@ -1088,9 +1180,12 @@ fn decode_picture(
                     &header,
                     &ext,
                     mpeg2_geometry,
-                    state.forward_anchor.as_ref(),
-                    state.backward_anchor.as_ref(),
+                    (
+                        state.forward_anchor.as_ref(),
+                        state.backward_anchor.as_ref(),
+                    ),
                     &state.matrices,
+                    state.threads,
                 )?
             }
         }
@@ -1449,6 +1544,21 @@ impl SequenceGeometry {
 /// followed by sequence_extension()"*); its absence makes it an
 /// ISO/IEC 11172-2 sequence, whose geometry and quantiser matrices
 /// come from the header alone (§2.4.2.3). Also returns its output properties.
+///
+/// The frame rate declared by the sequence header at the start of
+/// `buf` (see [`SequenceDecoder::frame_rate`]).
+fn sequence_frame_rate_at(buf: &[u8]) -> Option<(u32, u32)> {
+    let header = crate::sequence_header::Mpeg2SequenceHeader::parse(buf).ok()?;
+    let (n, d) = crate::vbv::frame_rate_value(header.frame_rate_code).ok()?;
+    match Mpeg2Sequence::from_buf(buf) {
+        Ok(seq) => Some((
+            n * (u32::from(seq.extension.frame_rate_extension_n) + 1),
+            d * (u32::from(seq.extension.frame_rate_extension_d) + 1),
+        )),
+        Err(_) => Some((n, d)),
+    }
+}
+
 fn sequence_geometry_at(buf: &[u8]) -> Result<(SequenceGeometry, SequenceOutput)> {
     // Only absence of an extension selects MPEG-1. A split, truncated or
     // malformed MPEG-2 extension must never silently downgrade the stream.
@@ -1625,9 +1735,9 @@ fn reconstruct_picture(
     header: &Mpeg2PictureHeader,
     ext: &PictureCodingExtension,
     base_geometry: IntraPictureParams,
-    forward_anchor: Option<&FrameBuffer>,
-    backward_anchor: Option<&FrameBuffer>,
+    (forward_anchor, backward_anchor): (Option<&FrameBuffer>, Option<&FrameBuffer>),
     matrices: &QuantiserMatrixState,
+    threads: usize,
 ) -> Result<DecodedFrame> {
     // Overlay the per-picture §6.2.3.1 DCT-context flags onto the
     // sequence geometry.
@@ -1668,11 +1778,12 @@ fn reconstruct_picture(
                 "§6.1.1.11: P-picture before any I/P anchor exists (no forward reference)",
             ))?;
             let params = inter_params(header, ext, geometry);
-            let (frame, placed) = decode_inter_picture_with_matrices(
+            let (frame, placed) = decode_inter_picture_with_threads(
                 picture_region,
                 params,
                 ReferenceFrames::forward_only(forward),
                 matrices,
+                threads,
             )?;
             require_full_coverage(placed, geometry.mb_width(), geometry.mb_height())?;
             frame
@@ -1687,11 +1798,12 @@ fn reconstruct_picture(
                 "§6.1.1.11: B-picture before two I/P anchors exist (no backward reference)",
             ))?;
             let params = inter_params(header, ext, geometry);
-            let (frame, placed) = decode_inter_picture_with_matrices(
+            let (frame, placed) = decode_inter_picture_with_threads(
                 picture_region,
                 params,
                 ReferenceFrames::bidirectional(forward, backward),
                 matrices,
+                threads,
             )?;
             require_full_coverage(placed, geometry.mb_width(), geometry.mb_height())?;
             frame

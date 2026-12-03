@@ -274,6 +274,70 @@ sequences) — pinned by the hand-built `mpeg1-dpics-48x32.m1v` fixture
 decoded sample-exactly against closed-form §2.4.4.1 arithmetic (no
 black-box reference decoder in reach accepts type-4 pictures).
 
+## Black-box interoperability matrix
+
+`tests/blackbox_matrix.rs` runs the crate against a black-box
+MPEG-1 / MPEG-2 encoder and decoder binary (the test skips when the
+binary is absent, generates everything in a temporary
+directory, and runs a reduced set in debug builds — use `--release`
+for the whole matrix):
+
+- **foreign → ours, 279 streams, 279 pass**: black-box encodes over
+  B-picture counts 0–6, quantiser scales 1–31, sizes 2×2 … 4112×2304
+  (odd, non-multiple-of-16, `horizontal_size_extension` /
+  `vertical_size_extension`), bit rates 20 kbit/s – 40 Mbit/s
+  (escape coding, saturation), open and closed GOPs, slice
+  structures, every Table 6-4 frame rate, 4:2:0 and 4:2:2, intra DC
+  precision 8–11, alternate scan, intra VLC format, non-linear
+  quantiser, downloaded matrices, sequence display / user data /
+  drop-frame time codes, and interlaced frame pictures (field DCT,
+  field prediction, both field orders). Plus five mid-stream
+  sequence changes (size, chroma format, MPEG-1 ↔ MPEG-2).
+- **ours → foreign, 345 streams, 345 pass**: every option of the
+  runtime encoder (below) over 4:2:0 / 4:2:2 / 4:4:4 — the four
+  picture structures, dual prime, 16×8, skipped macroblocks,
+  concealment vectors, pulldown flags, every `f_code`, CBR from
+  300 kbit/s to 15 Mbit/s, sizes 2×2 … 1920×1080 and 4094 wide /
+  tall — decoded by the black box without a diagnostic and equal to
+  this crate's own decode within the bound. Plus the repeat pictures
+  of the CBR fallback, in both syntaxes.
+
+**The bound.** Annex A of both standards specifies the inverse DCT
+only to IEEE Std 1180-1990 accuracy, so two conforming decoders are
+not bit-exact with each other: intra-only streams are held to
+`|Δ| ≤ 2` (observed 1), GOPs of up to 15 pictures to `|Δ| ≤ 3`, and
+the long-GOP rows (120–150 predicted pictures with no intra refresh)
+to `|Δ| ≤ 8` (observed 4–6). The difference does grow along a chain
+of predicted pictures — that is the accumulation Annex A bounds by
+requiring an intra refresh every 132 predicted pictures — and the
+black-box decoder's own selectable transforms differ from each other
+by 8–16 levels on the same long-GOP streams.
+
+What the matrix found and this round fixed: the CBR controller
+failing at low rates (it spent the buffer before the next I-picture)
+and at high rates (a default buffer smaller than one picture period),
+`repeat_first_field` rejected in interlaced sequences, and MPEG-1
+pictures taller than 2800 lines written as streams no decoder
+accepts. The decoder had no failures.
+
+**Never verified against an outside stream** (no black-box encoder
+produces them; they are covered by this crate's own encoder, whose
+output the black-box *decoder* accepts where it supports the
+feature): field pictures, dual-prime and 16×8 prediction,
+concealment motion vectors, 4:4:4, `repeat_first_field`, slices
+starting mid-row. **Verified by nothing outside this crate**:
+D-pictures (the black-box decoder emits no frames for them) and the
+scalable layers / data partitioning.
+
+Two behaviours of the black-box reader to know about: with its
+bitstream-checking mode on it reports the stream-terminating
+`sequence_end_code` (§6.2.1) as trailing slice data and flags the
+last picture, and with its abort-on-error mode on it refuses a lone
+field picture per packet. Both are packetisation matters of that
+reader — the default mode decodes every stream above cleanly — so
+the matrix runs it in its default mode and requires an empty
+diagnostic log.
+
 ## Runtime decoder
 
 `register` / `register_codecs` install `oxideav_core::Decoder`
@@ -287,6 +351,15 @@ parses validated initial sequence geometry; `receive_frame` reconstructs and
 returns display-order pictures before EOF. `flush` only marks the input end
 and enables the final picture/anchor drain. `reset` discards compressed data,
 timestamps, references, partial fields and published geometry.
+
+- **Stream parameters**: picture size, pixel format (4:2:0 / 4:2:2 /
+  4:4:4) and frame rate are reported through `output_params()`,
+  `output_video_dimensions()`, and `output_pixel_format()`; when a later
+  sequence header changes the shape, a `Frame::StreamParams` event
+  precedes the first frame of the new shape and
+  `output_params_generation()` advances.
+- **Options**: `Mpeg12DecoderOptions` (`strict = true` rejects damaged
+  or unreferenced pictures instead of concealing/dropping them).
 
 Packet input may begin anywhere, for example after a seek. Like FFmpeg, the
 adapter discards pictures before the first sequence header, P/B pictures
@@ -337,18 +410,14 @@ frame path also charges every macroblock attempt against a per-picture
 budget of twice the grid, including failed attempts and repeated slices.
 Other paths stop at the first slice exceeding the grid. MPEG-1 D pictures,
 which have their own macroblock loop, are bounded the same way.
-`output_video_dimensions` reports visible sequence dimensions before first
-output and exactly the last returned frame thereafter; `output_pixel_format`
-follows the same rule. Packed output excludes macroblock padding. Unique
-output planes are transferred without copying,
-while retained reference planes are copied only into the caller-owned frame.
-The direct
-`decoder::make_decoder` factory and the `oxideav_core::register!`
-registry path both reach it. `tests/runtime_decoder.rs` proves the
-trait output is **sample-exact** with `decode_video_sequence` on the
-real 352×240 4:2:0 fixture (and under a split-packet feed), that both
-codec ids resolve through a `RuntimeContext`, and that `reset` makes the
-decoder reusable.
+Packed output excludes macroblock padding. Unique output planes are
+transferred without copying, while retained reference planes are copied only
+into the caller-owned frame. The direct `decoder::make_decoder` factory and
+the `oxideav_core::register!` registry path both reach it.
+`tests/runtime_decoder.rs` proves the trait output is **sample-exact** with
+`decode_video_sequence` on the real 352×240 4:2:0 fixture (and under a
+split-packet feed), that both codec ids resolve through a `RuntimeContext`,
+and the parameter, timing and concealment behaviour above.
 
 `tests/streaming_reference.rs` compares all frames and counts from eleven
 MPEG-1/2 streams against FFmpeg `-idct simple`, including B pictures, field
@@ -803,11 +872,18 @@ are pinned in the corpus, and each loop has a fuzz target.
 `mpeg1video` and `mpeg2video` codec ids beside the decoders (the
 direct `encoder::make_encoder` factory is exported too). The
 `encoder::Mpeg12Encoder` adapter drives the display-order assemblers
-behind the frame-to-packet `Encoder` contract: display-order frames
-buffered via `send_frame` are assembled at `flush()` into one
-keyframe-flagged packet carrying the finished elementary stream
-(`NeedMore` before the flush, `Eof` after the drain; two partition
-packets under data partitioning).
+behind the frame-to-packet `Encoder` contract: frames go in display
+order, and **one packet per coded frame** (a field pair is one
+packet) comes out in coded order — `pts` the frame's presentation
+time (the input frame's, or its display index), `dts` the decode
+time, the keyframe flag on I-pictures. The assemblers code closed
+GOPs, so the adapter runs them a GOP at a time: a GOP's packets are
+available when the next GOP's first frame arrives (or at `flush()`),
+each GOP's first packet starts with a sequence header and a GOP
+header carrying the running time code, and the encoder holds at most
+one GOP of input. `rate_control = cbr` (the Annex C buffer model runs
+across GOPs) and `data_partitioning` (two partition packets) still
+code the whole sequence at `flush()`.
 
 The **whole assembler surface** is reachable through the typed option
 schema `Mpeg12EncoderOptions` (`oxideav_core::CodecOptionsStruct`,
@@ -821,11 +897,31 @@ flags (`intra_vlc_format`, `alternate_scan`, `q_scale_type`,
 (`bit_rate_value` / `vbv_buffer_size_value`, with `bit_rate` and the
 Table 6-4 `frame_rate` taken from `CodecParameters`), §7.10
 `data_partitioning` (a `priority_breakpoint`) and `mpeg1_d_pictures`,
-plus the GOP knobs `quantiser_scale_code` / `b_between` /
-`anchors_per_gop` / `f_code` / `backward_f_code`. The pixel format
+plus the GOP knobs `quantiser_scale_code` / `b_quantiser_scale_code`
+(a separate quantiser for B-pictures) / `b_between` /
+`anchors_per_gop` / `f_code` / `backward_f_code`. Skipped macroblocks
+are on by default. The pixel format
 selects 4:2:0 / 4:2:2 / 4:4:4. `tests/runtime_encoder_options.rs`
 round-trips every option through the direct `encoder::make_encoder`
 factory and the registry.
+
+**Compression against the black-box encoder** (its defaults, same GOP
+structure `I B B P`, 13-picture GOPs, eight constant quantisers 2–24,
+BD-rate over all-plane PSNR; negative = this crate needs fewer bits):
+
+| clip | MPEG-2 | MPEG-1 |
+|---|---|---|
+| `testsrc2` 352×288 | −4.3 % | −5.3 % |
+| `mandelbrot` zoom 352×288 | +2.4 % | +1.3 % |
+| panning 720×480 with temporal grain | +3.0 % | +2.0 % |
+| mean | **+0.4 %** (was +5.8 %) | **−0.7 %** (was +4.9 %) |
+
+The gain is skipped macroblocks (§7.6.6 / §2.4.4.4), now emitted by
+default. A coarser B-picture quantiser (`b_quantiser_scale_code`)
+helps the first two clips (−10.3 % / −0.9 % at `1.25 q + 1.25`) and
+hurts the grain clip (+12.5 %), so it stays an option. The CBR
+controllers for frame pictures and MPEG-1 emit skipped macroblocks
+too; the interlaced structures do not yet.
 
 ## Not yet supported
 
@@ -839,19 +935,76 @@ factory and the registry.
   spec allows them under SNR / spatial scalability), field pictures in
   the SNR loop, temporal layers with `picture_mux_enable = 0` (the
   alignment is a systems-layer matter, §7.9.2).
-- **Runtime adapter** — `FrameEncodeOptions` ride the constant-quantiser
-  frame-picture assembler only (the CBR controllers drive the baseline
-  encoders), and the scalable encoders are reached through the direct
-  APIs (the registry contract emits one elementary stream).
+- **Runtime adapter** — concealment vectors and the cadence flags ride
+  the constant-quantiser frame-picture assembler only (of the
+  `FrameEncodeOptions`, the CBR controllers take skipped macroblocks);
+  CBR and data partitioning code the whole sequence at `flush()`; the
+  scalable encoders are reached through the direct APIs (the registry
+  contract emits one elementary stream).
+
+- **Encoder limits** — ISO/IEC 11172-2 pictures taller than 2800
+  lines (175 slice rows; the encoder starts a slice per row), CBR
+  content whose I-pictures exceed the buffer at the coarsest quantiser
+  (reported as an error; predicted pictures fall back to a picture
+  that repeats its reference, frame pictures and MPEG-1 only), motion
+  search beyond ±16 samples; open GOPs (every GOP is closed).
+
+## Performance
+
+Release build, Apple M-series, `testsrc2` with light temporal noise,
+`examples/encode_yuv` / `examples/decode_to_yuv` with file I/O
+included. The machine was shared with other builds while these were
+taken, so the figures are medians of three runs and the encode
+columns are also given as CPU seconds, which the load does not move.
+
+**Encode** (MPEG-2 frame pictures, default options, I B B P):
+
+| | 720×480 | 1920×1080 |
+|---|---|---|
+| start of the round, CPU s per frame | 0.540 | 4.53 |
+| candidates read from the reference plane | 0.057 | 0.31 |
+| + lower-bound rejection of candidates | 0.034 | 0.19 |
+| one thread, wall | 19.2 fps | 3.6 fps |
+| 4 threads, wall | 76.7 fps | 12.5 fps |
+| 8 threads, wall | 112.5 fps | — (four GOPs in the clip) |
+
+Two changes, both leaving every vector and so every stream byte for
+byte the same: the motion search reads each candidate's prediction
+straight from the reference plane (`motion_estimation::block_sad`)
+instead of forming a prediction block per candidate, and the
+frame-picture search rejects candidates through a lower bound on
+their SAD from block sums of the reference
+(`ReferenceSums` / `estimate_forward_mv_with_sums`: per 8×8 quadrant,
+`|Σ current − Σ candidate| ≤ SAD`), after a coarse probe of the
+window gives the bound something to beat. A thread budget
+(`Encoder::set_execution_context`) codes that many closed GOPs side
+by side.
+
+**Decode** (MPEG-2, 4 / 12 Mbit/s, I B B P, 15-picture GOPs):
+
+| threads | 720×480 | 1920×1080 |
+|---|---|---|
+| 1 | 496 fps | 123 fps |
+| 2 | 603 fps | 160 fps |
+| 4 | 889 fps | 233 fps |
+| 8 | 1090 fps | 269 fps |
+
+A thread budget (`Decoder::set_execution_context`,
+`SequenceDecoder::with_threads`) decodes the slices of P- and B-frame
+pictures in row bands on that many threads
+(`decode_inter_picture_with_threads`); I-pictures, field pictures and
+ISO/IEC 11172-2 streams stay serial. Both codecs default to serial
+and give the same output at every budget.
 
 ## Provenance
 
 The upstream parser and reconstruction code derives from ISO/IEC 13818-2:1995
 (ITU-T H.262) and ISO/IEC 11172-2:1993. This fork is not wholly clean-room:
-`src/simple_idct.rs` is a safe-Rust translation of FFmpeg's 8-bit simple IDCT,
-with its Michael Niedermayer / Aaron Holtzman attribution and LGPL notice.
-The integer kernel is used for exact `-idct simple` output; the original
-floating-point transform remains only as an analysis/encoder helper.
+`src/simple_idct.rs`, `src/ff_decode.rs`, `src/ff_tables.rs`, and
+`src/error_resilience.rs` include safe-Rust ports derived from FFmpeg's 8-bit
+simple IDCT and MPEG-1/2 frame decoder/concealment, with their attribution and
+LGPL notices. Upstream's IEEE 1180 integer partial-butterfly transform in
+`src/idct.rs` is preserved for the direct block/encoder API.
 
 ## License
 

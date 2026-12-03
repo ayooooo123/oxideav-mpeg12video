@@ -27,6 +27,7 @@ fn drain(dec: &mut dyn Decoder, bytes: &mut Vec<u8>) -> Result<usize, Error> {
                 for plane in frame.planes { bytes.extend_from_slice(&plane.data); }
                 frames += 1;
             }
+            Ok(Frame::StreamParams(_)) => continue,
             Ok(_) => panic!("non-video output"),
             Err(Error::NeedMore | Error::Eof) => return Ok(frames),
             Err(err) => return Err(err),
@@ -98,7 +99,11 @@ fn geometry_describes_returned_frame_not_later_sequence() {
     dec.send_packet(&packet(&b)).unwrap();
     dec.flush().unwrap();
     for index in 0..30 {
-        let Frame::Video(_) = dec.receive_frame().unwrap() else { panic!("video"); };
+        let frame = match dec.receive_frame().unwrap() {
+            Frame::StreamParams(_) => dec.receive_frame().unwrap(),
+            other => other,
+        };
+        let Frame::Video(_) = frame else { panic!("video"); };
         assert_eq!(dec.output_video_dimensions(), Some(if index < 15 {(100,62)} else {(96,64)}));
         assert_eq!(dec.output_pixel_format(), Some(if index < 15 {PixelFormat::Yuv420P} else {PixelFormat::Yuv422P}));
     }

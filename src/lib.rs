@@ -503,8 +503,8 @@ pub use data_partitioning::{
     decode_data_partitioned, merge_data_partitions, split_data_partitions,
 };
 pub use decoder::{
-    MPEG1_CODEC_ID_STR, MPEG2_CODEC_ID_STR, Mpeg12Decoder, frame_buffer_to_video_frame,
-    make_decoder,
+    MPEG1_CODEC_ID_STR, MPEG2_CODEC_ID_STR, Mpeg12Decoder, Mpeg12DecoderOptions,
+    frame_buffer_to_video_frame, make_decoder,
 };
 pub use encode_options::{FrameEncodeOptions, FrameEncodeStats};
 pub use encoder::{
@@ -535,10 +535,12 @@ pub use intra_encoder::{
     encode_intra_picture_with_slice_length,
 };
 pub use mpeg1_encoder::{
-    encode_mpeg1_b_picture, encode_mpeg1_d_picture, encode_mpeg1_d_sequence,
-    encode_mpeg1_display_order_sequence, encode_mpeg1_intra_picture,
+    encode_mpeg1_b_picture, encode_mpeg1_b_picture_with_skips, encode_mpeg1_d_picture,
+    encode_mpeg1_d_sequence, encode_mpeg1_display_order_sequence,
+    encode_mpeg1_display_order_sequence_with_skips, encode_mpeg1_intra_picture,
     encode_mpeg1_intra_picture_with_slice_length, encode_mpeg1_intra_stream,
-    encode_mpeg1_p_picture,
+    encode_mpeg1_p_picture, encode_mpeg1_p_picture_with_skips, encode_mpeg1_repeat_b_picture,
+    encode_mpeg1_repeat_p_picture,
 };
 pub use mpeg1_picture::Mpeg1PictureParams;
 pub use mpeg1_stream_writer::{
@@ -547,12 +549,12 @@ pub use mpeg1_stream_writer::{
 };
 pub use p_picture_encoder::{
     encode_p_picture, encode_p_picture_with_matrices, encode_p_picture_with_options,
-    encode_p_picture_with_stats,
+    encode_p_picture_with_stats, encode_repeat_b_picture, encode_repeat_p_picture,
 };
 pub use picture_header::PictureCodingType;
 pub use rate_control::{
     CbrConfig, CbrEncoded, encode_cbr_gop_sequence, encode_field_cbr_gop_sequence,
-    encode_mpeg1_cbr_sequence,
+    encode_mpeg1_cbr_sequence, encode_mpeg1_cbr_sequence_with_skips,
 };
 pub use sequence_extension::ChromaFormat;
 pub use snr_scalability::{SnrEncoded, decode_snr_scalable_sequence, encode_snr_enhancement_layer};
@@ -671,7 +673,8 @@ pub use mb_address_increment::{
 };
 #[doc(hidden)] // internal: encoder motion-search re-exports
 pub use motion_estimation::{
-    MotionSearchResult, estimate_forward_mv, frame_vector_legal, max_search_range,
+    MotionSearchResult, ReferenceSums, estimate_forward_mv, estimate_forward_mv_with_sums,
+    frame_vector_legal, max_search_range,
 };
 #[doc(hidden)] // internal: §6.2.5.2 motion-vector re-exports
 pub use motion_vector::{
@@ -747,7 +750,7 @@ pub use picture_header::{
 #[doc(hidden)] // internal: picture-level reconstruction re-exports
 pub use picture_reconstruction::{
     PicturePredictionParams, decode_field_picture, decode_field_picture_with_matrices,
-    decode_inter_picture, decode_inter_picture_with_matrices,
+    decode_inter_picture, decode_inter_picture_with_matrices, decode_inter_picture_with_threads,
 };
 #[doc(hidden)] // internal: §6.2.3.5 extension re-exports
 pub use picture_spatial_scalable_extension::{
